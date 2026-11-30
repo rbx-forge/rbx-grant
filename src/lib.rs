@@ -152,10 +152,13 @@ const SCOPE: &str = "asset-permissions:write";
 const GRANT_PATH: &str = "/asset-permissions-api/v1/assets/permissions";
 
 /// Who can grant, said wherever a refusal may come from not knowing it.
-const KEY_RULE: &str = "The key has to be a user's key (rbx-apikey creates user keys), and \
-                        that user needs rights on the assets and edit access to the universe, \
-                        personally or through a group role. A game's own deploy key is \
-                        usually the wrong key.";
+const KEY_RULE: &str = "The key has to be a user's API key (one created by a user account, \
+                        not a group), and that user needs rights on the assets and edit access \
+                        to the universe, personally or through a group role. A game's own \
+                        deploy key is usually the wrong key.";
+
+/// How many ids the question lists before it counts the rest.
+const LISTED_IDS: usize = 20;
 
 /// Said whenever an asset was not granted.
 const RERUN_IS_SAFE: &str = "The assets granted so far stay granted, and running the same \
@@ -164,6 +167,51 @@ const RERUN_IS_SAFE: &str = "The assets granted so far stay granted, and running
 
 pub async fn run(cli: Cli) -> Result<()> {
     let format = OutputFormat::from_json_flag(cli.json);
+    match prepare_and_send(cli, format).await {
+        Ok(Finished::DryRun(plan)) => {
+            if format.is_json() {
+                rbx_core::output::emit(&Document::planned(&plan))?;
+            } else {
+                println!(
+                    "\n{} nothing was sent. Without --dry-run, the tool asks before granting.",
+                    "Dry run:".bold()
+                );
+            }
+            Ok(())
+        }
+        Ok(Finished::Sent(plan, report)) => {
+            if format.is_json() {
+                rbx_core::output::emit(&Document::done(&plan, &report))?;
+            } else {
+                report.print();
+            }
+            report.verdict()
+        }
+        // A run that stops before sending (no ids, no target, no key, nobody
+        // to ask) still writes its one document under --json, so a script
+        // reads the reason from stdout like any other outcome.
+        Err(error) => {
+            if format.is_json() {
+                rbx_core::output::emit(&Stopped {
+                    schema_version: SCHEMA_VERSION,
+                    error: format!("{error:#}"),
+                })?;
+            }
+            Err(error)
+        }
+    }
+}
+
+/// How a run that got as far as a plan ended.
+#[derive(Debug)]
+enum Finished {
+    DryRun(Plan),
+    Sent(Plan, Report),
+}
+
+/// Everything up to the answers: the ids, the target, the key, the question,
+/// and the requests. An error here means nothing was sent.
+async fn prepare_and_send(cli: Cli, format: OutputFormat) -> Result<Finished> {
     let gathered = gather_ids(&cli.ids, cli.file.as_deref(), Path::new(CONFIG_FILE))?;
     let described = gathered.describe();
 
@@ -188,12 +236,13 @@ pub async fn run(cli: Cli) -> Result<()> {
     if !cli.dry_run && api_key.is_none() {
         bail!(
             "an Open Cloud API key is required. Pass --api-key or set RBX_API_KEY, with a \
-             user's key that carries the `{SCOPE}` scope."
+             user's API key (one created by a user account, not a group) that carries the \
+             `{SCOPE}` scope."
         );
     }
 
     format.note(described);
-    format.note(plan.headline(cli.dry_run));
+    format.note(plan.headline());
     if cli.dry_run && !format.is_json() {
         for id in &plan.ids {
             println!("  {id}");
@@ -214,27 +263,10 @@ pub async fn run(cli: Cli) -> Result<()> {
     };
     let ask = |prompt: &str| rbx_core::confirm::confirm_always(prompt, false);
 
-    match carry_out(&ctx, &plan, mode, ask).await? {
-        None => {
-            if format.is_json() {
-                rbx_core::output::emit(&Document::planned(&plan))?;
-            } else {
-                println!(
-                    "\n{} nothing was sent. Without --dry-run, the tool asks before granting.",
-                    "Dry run:".bold()
-                );
-            }
-            Ok(())
-        }
-        Some(report) => {
-            if format.is_json() {
-                rbx_core::output::emit(&Document::done(&plan, &report))?;
-            } else {
-                report.print();
-            }
-            report.verdict()
-        }
-    }
+    Ok(match carry_out(&ctx, &plan, mode, ask).await? {
+        None => Finished::DryRun(plan),
+        Some(report) => Finished::Sent(plan, report),
+    })
 }
 
 /// What a run will do: which assets, to which universe.
@@ -262,7 +294,7 @@ impl Plan {
         self.ids.len().div_ceil(BATCH_SIZE)
     }
 
-    fn headline(&self, dry_run: bool) -> String {
+    fn headline(&self) -> String {
         let with = if self.dependencies {
             "with their dependencies"
         } else {
@@ -272,16 +304,27 @@ impl Plan {
             1 => "1 request".to_string(),
             n => format!("{n} requests"),
         };
-        let verb = if dry_run {
-            "Dry run: would grant"
-        } else {
-            "Plan: grant"
-        };
         format!(
-            "{verb} {} permission to use {} asset(s), {with}, in {requests}.",
+            "Plan: grant {} permission to use {} asset(s), {with}, in {requests}.",
             self.target(),
             self.ids.len()
         )
+    }
+
+    /// The ids as the question shows them: the first [`LISTED_IDS`], then a
+    /// count of the rest, so a long list does not push the question off the
+    /// screen.
+    fn listing(&self) -> String {
+        let mut lines: Vec<String> = self
+            .ids
+            .iter()
+            .take(LISTED_IDS)
+            .map(|id| format!("  {id}"))
+            .collect();
+        if self.ids.len() > LISTED_IDS {
+            lines.push(format!("  ... and {} more", self.ids.len() - LISTED_IDS));
+        }
+        lines.join("\n")
     }
 
     /// The question asked before sending: the count, the target, and that
@@ -324,6 +367,7 @@ async fn carry_out(
                  asking, or --dry-run to see the plan."
             );
         }
+        println!("{}", plan.listing());
         ask(&plan.prompt())?;
     }
     Ok(Some(grant_all(ctx, plan).await))
@@ -376,6 +420,13 @@ fn gather_ids(given: &[u64], file: Option<&Path>, config: &Path) -> Result<Gathe
         }
     };
     if all.is_empty() {
+        if let Some(path) = file {
+            bail!(
+                "{} has no asset ids: only comments or blank lines. Add ids to it, or pass \
+                 them on the command line.",
+                path.display()
+            );
+        }
         bail!(
             "No asset ids given. Pass ids, --file <path>, or list them in {CONFIG_FILE} as \
              `assets = [...]`."
@@ -409,8 +460,9 @@ fn read_config(path: &Path) -> Result<Option<Vec<u64>>> {
             return Err(error).with_context(|| format!("reading {}", path.display()));
         }
     };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let config: Config =
-        toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+        toml::from_str(text).with_context(|| format!("reading {}", path.display()))?;
     Ok(Some(config.assets))
 }
 
@@ -426,6 +478,9 @@ fn read_ids_file(path: &Path) -> Result<Vec<u64>> {
 /// The comment is cut off per line before anything is split, so the words of
 /// `# music for the lobby` are not read as ids.
 fn parse_ids(text: &str) -> Result<Vec<u64>> {
+    // A file saved as "UTF-8 with BOM" (Notepad does it) starts with one, and
+    // it would otherwise be read as part of the first id.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut ids = Vec::new();
     for (number, line) in text.lines().enumerate() {
         let code = line.split_once('#').map_or(line, |(code, _comment)| code);
@@ -501,11 +556,50 @@ fn explain(code: &str) -> Option<&'static str> {
     }
 }
 
-/// Every asset's outcome, in the order of the plan, and the failure that
-/// stopped the run, if one did.
+/// An error inside a 200 that is not about an asset of its request.
+///
+/// With `grantToDependencies` on, an asset the request did not name can only
+/// be one Roblox reached on its own: a dependency, most likely, though nobody
+/// has measured that answer yet. An error that names no asset at all is kept
+/// too. Either way the run fails: an asset reported granted may not work
+/// without what failed here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OtherError {
+    /// The asset it names, which the request did not; `None` when it names
+    /// none.
+    asset_id: Option<u64>,
+    code: String,
+    message: Option<String>,
+}
+
+impl OtherError {
+    fn kind(&self) -> &'static str {
+        match self.asset_id {
+            Some(_) => "other_asset",
+            None => "no_asset",
+        }
+    }
+}
+
+/// A code with its explanation and Roblox's own text, as a line shows it.
+fn told(code: &str, message: Option<&str>) -> String {
+    let mut line = code.to_string();
+    if let Some(plain) = explain(code) {
+        line.push_str(&format!(": {plain}"));
+    }
+    if let Some(message) = message {
+        line.push_str(&format!(" (Roblox: {message})"));
+    }
+    line
+}
+
+/// Every asset's outcome, in the order of the plan, the errors that were
+/// about no asset of the plan, and the failure that stopped the run, if one
+/// did.
 #[derive(Debug)]
 struct Report {
     outcomes: Vec<(u64, Outcome)>,
+    others: Vec<OtherError>,
     stopped: Option<anyhow::Error>,
 }
 
@@ -526,14 +620,7 @@ impl Report {
             match outcome {
                 Outcome::Granted => println!("  {} {id} granted", "✓".green()),
                 Outcome::Refused { code, message } => {
-                    let mut line = format!("  {} {id} {code}", "✗".red());
-                    if let Some(plain) = explain(code) {
-                        line.push_str(&format!(": {plain}"));
-                    }
-                    if let Some(message) = message {
-                        line.push_str(&format!(" ({message})"));
-                    }
-                    println!("{line}");
+                    println!("  {} {id} {}", "✗".red(), told(code, message.as_deref()));
                 }
                 Outcome::Unreported => println!(
                     "  {} {id}: Roblox's answer did not mention this asset",
@@ -543,6 +630,17 @@ impl Report {
                     println!("  {} {id}: its request failed (below)", "✗".red())
                 }
                 Outcome::NotSent => println!("  {} {id}: not sent", "-".dimmed()),
+            }
+        }
+        for other in &self.others {
+            let said = told(&other.code, other.message.as_deref());
+            match other.asset_id {
+                Some(id) => println!(
+                    "  {} {id} {said}, an asset the request did not name (a dependency, most \
+                     likely)",
+                    "✗".red()
+                ),
+                None => println!("  {} an error about no asset: {said}", "✗".red()),
             }
         }
         if let Some(error) = &self.stopped {
@@ -562,22 +660,45 @@ impl Report {
                 summary.push_str(&format!(", {n} {label}"));
             }
         }
+        if !self.others.is_empty() {
+            summary.push_str(&format!(", {} other error(s)", self.others.len()));
+        }
         println!("\n{} {summary}", "Done:".bold());
 
-        let refused_otherwise = self.outcomes.iter().any(|(_, outcome)| {
-            matches!(outcome, Outcome::Refused { code, .. } if explain(code).is_none())
-        });
+        let refused_otherwise = self
+            .outcomes
+            .iter()
+            .any(|(_, outcome)| {
+                matches!(outcome, Outcome::Refused { code, .. } if explain(code).is_none())
+            })
+            || self
+                .others
+                .iter()
+                .any(|other| explain(&other.code).is_none());
         if refused_otherwise {
             println!("{KEY_RULE}");
         }
     }
 
-    /// The run's exit: an error when any asset was not granted.
+    /// The run's exit: an error when any asset was not granted, or when
+    /// Roblox reported an error about an asset outside the plan.
     fn verdict(&self) -> Result<()> {
+        let mut said = Vec::new();
         match self.not_granted() {
-            0 => Ok(()),
-            n => bail!("{n} asset(s) not granted. {RERUN_IS_SAFE}"),
+            0 => {}
+            n => said.push(format!("{n} asset(s) not granted.")),
         }
+        match self.others.len() {
+            0 => {}
+            n => said.push(format!(
+                "Roblox reported {n} error(s) about assets the request did not name (a \
+                 dependency, most likely) or about no asset."
+            )),
+        }
+        if said.is_empty() {
+            return Ok(());
+        }
+        bail!("{} {RERUN_IS_SAFE}", said.join(" "))
     }
 }
 
@@ -587,6 +708,7 @@ impl Report {
 /// reported as such.
 async fn grant_all(ctx: &Ctx, plan: &Plan) -> Report {
     let mut outcomes = Vec::with_capacity(plan.ids.len());
+    let mut others = Vec::new();
     let mut stopped = None;
     for batch in plan.ids.chunks(BATCH_SIZE) {
         if stopped.is_some() {
@@ -594,14 +716,21 @@ async fn grant_all(ctx: &Ctx, plan: &Plan) -> Report {
             continue;
         }
         match grant_batch(ctx, plan.universe_id, batch, plan.dependencies).await {
-            Ok(answered) => outcomes.extend(answered),
+            Ok(answer) => {
+                outcomes.extend(answer.outcomes);
+                others.extend(answer.others);
+            }
             Err(error) => {
                 outcomes.extend(batch.iter().map(|id| (*id, Outcome::RequestFailed)));
                 stopped = Some(error);
             }
         }
     }
-    Report { outcomes, stopped }
+    Report {
+        outcomes,
+        others,
+        stopped,
+    }
 }
 
 #[derive(Serialize)]
@@ -632,7 +761,7 @@ async fn grant_batch(
     universe_id: u64,
     ids: &[u64],
     dependencies: bool,
-) -> Result<Vec<(u64, Outcome)>> {
+) -> Result<Answer> {
     let body = GrantRequest {
         subject_type: "Universe",
         subject_id: universe_id.to_string(),
@@ -668,11 +797,21 @@ async fn grant_batch(
     read_answer(&text, ids)
 }
 
+/// What one 200 said: each sent id's outcome, in the order sent, and the
+/// errors about anything else.
+#[derive(Debug)]
+struct Answer {
+    outcomes: Vec<(u64, Outcome)>,
+    others: Vec<OtherError>,
+}
+
 /// Each sent id's outcome, read from a 200's body.
 ///
 /// The status says only that the request was understood: an asset Roblox
-/// could not grant is listed in `errors` under the same 200.
-fn read_answer(text: &str, sent: &[u64]) -> Result<Vec<(u64, Outcome)>> {
+/// could not grant is listed in `errors` under the same 200. An error is never
+/// dropped: one about an asset the request did not name, or about no asset,
+/// is kept as an [`OtherError`].
+fn read_answer(text: &str, sent: &[u64]) -> Result<Answer> {
     let answer: Value = serde_json::from_str(text).with_context(|| {
         format!(
             "Roblox answered the grant with a body this tool cannot read, so some assets may \
@@ -688,15 +827,13 @@ fn read_answer(text: &str, sent: &[u64]) -> Result<Vec<(u64, Outcome)>> {
         .filter_map(as_id)
         .collect();
     let mut refused = std::collections::HashMap::new();
+    let mut others = Vec::new();
     for error in answer
         .get("errors")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
     {
-        let Some(id) = error.get("assetId").and_then(as_id) else {
-            continue;
-        };
         let code = match error.get("code") {
             Some(Value::String(code)) => code.clone(),
             Some(other) => other.to_string(),
@@ -707,11 +844,20 @@ fn read_answer(text: &str, sent: &[u64]) -> Result<Vec<(u64, Outcome)>> {
             .and_then(Value::as_str)
             .filter(|message| !message.is_empty())
             .map(str::to_string);
-        refused
-            .entry(id)
-            .or_insert(Outcome::Refused { code, message });
+        let asset_id = error.get("assetId").and_then(as_id);
+        match asset_id {
+            Some(id) if sent.contains(&id) && !refused.contains_key(&id) => {
+                refused.insert(id, Outcome::Refused { code, message });
+            }
+            Some(id) if sent.contains(&id) => {}
+            _ => others.push(OtherError {
+                asset_id,
+                code,
+                message,
+            }),
+        }
     }
-    Ok(sent
+    let outcomes = sent
         .iter()
         .map(|id| {
             let outcome = if granted.contains(id) {
@@ -721,7 +867,8 @@ fn read_answer(text: &str, sent: &[u64]) -> Result<Vec<(u64, Outcome)>> {
             };
             (*id, outcome)
         })
-        .collect())
+        .collect();
+    Ok(Answer { outcomes, others })
 }
 
 /// An id as Roblox may write it: a number, or a number in a string.
@@ -748,7 +895,10 @@ fn refusal(error: anyhow::Error) -> anyhow::Error {
         shown_body(body).trim_end_matches('.')
     );
     match status.as_u16() {
-        403 => anyhow::anyhow!("{said}. The key needs the `{SCOPE}` scope. {KEY_RULE}"),
+        403 => anyhow::anyhow!(
+            "{said}. The key needs the `{SCOPE}` scope. A 403 can also come from an IP \
+             restriction on the key, or from a user with no access to the universe. {KEY_RULE}"
+        ),
         401 => anyhow::anyhow!(
             "{said}. The key was not accepted: check that it is whole, not expired, and allowed \
              from this IP address."
@@ -758,7 +908,9 @@ fn refusal(error: anyhow::Error) -> anyhow::Error {
             // on top when it said one.
             let retry_said = (error.chain().count() > 1).then(|| error.to_string());
             match retry_said {
-                Some(retry) => anyhow::anyhow!("{retry}: {said}."),
+                Some(retry) => {
+                    anyhow::anyhow!("{}. {said}.", retry.trim_end_matches(['.', ' ']))
+                }
                 None => anyhow::anyhow!("{said}."),
             }
         }
@@ -814,11 +966,23 @@ struct Document {
     grant_to_dependencies: bool,
     dry_run: bool,
     assets: Vec<AssetEntry>,
+    /// Errors Roblox reported about assets the request did not name, or
+    /// about no asset.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    other_errors: Vec<OtherEntry>,
     granted: usize,
     not_granted: usize,
     /// The failure that stopped the run, when one did.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+/// The document of a run that stopped before it had a plan to send: no ids,
+/// no target, no key, or nobody to ask.
+#[derive(Debug, Serialize)]
+struct Stopped {
+    schema_version: u32,
+    error: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -827,10 +991,39 @@ struct AssetEntry {
     /// `planned` on a dry run; otherwise `granted`, `refused`, `unreported`,
     /// `request_failed` or `not_sent`.
     status: &'static str,
+    #[serde(flatten)]
+    error: Option<ErrorFields>,
+}
+
+/// A code, Roblox's own text kept apart from this tool's explanation.
+#[derive(Debug, Serialize)]
+struct ErrorFields {
+    code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<String>,
+    roblox_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<String>,
+    hint: Option<&'static str>,
+}
+
+impl ErrorFields {
+    fn new(code: &str, message: Option<&str>) -> Self {
+        Self {
+            code: code.to_string(),
+            roblox_message: message.map(str::to_string),
+            hint: explain(code),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct OtherEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset_id: Option<String>,
+    /// `other_asset` for an asset the request did not name, `no_asset` for
+    /// an error that names none.
+    kind: &'static str,
+    #[serde(flatten)]
+    error: ErrorFields,
 }
 
 impl Document {
@@ -842,6 +1035,7 @@ impl Document {
             grant_to_dependencies: plan.dependencies,
             dry_run,
             assets,
+            other_errors: Vec::new(),
             granted: 0,
             not_granted: 0,
             error: None,
@@ -855,8 +1049,7 @@ impl Document {
             .map(|id| AssetEntry {
                 asset_id: id.to_string(),
                 status: "planned",
-                code: None,
-                message: None,
+                error: None,
             })
             .collect();
         Self::base(plan, true, assets)
@@ -866,25 +1059,28 @@ impl Document {
         let assets = report
             .outcomes
             .iter()
-            .map(|(id, outcome)| {
-                let (code, message) = match outcome {
-                    Outcome::Refused { code, message } => (
-                        Some(code.clone()),
-                        message
-                            .clone()
-                            .or_else(|| explain(code).map(str::to_string)),
-                    ),
-                    _ => (None, None),
-                };
-                AssetEntry {
-                    asset_id: id.to_string(),
-                    status: outcome.status(),
-                    code,
-                    message,
-                }
+            .map(|(id, outcome)| AssetEntry {
+                asset_id: id.to_string(),
+                status: outcome.status(),
+                error: match outcome {
+                    Outcome::Refused { code, message } => {
+                        Some(ErrorFields::new(code, message.as_deref()))
+                    }
+                    _ => None,
+                },
+            })
+            .collect();
+        let other_errors = report
+            .others
+            .iter()
+            .map(|other| OtherEntry {
+                asset_id: other.asset_id.map(|id| id.to_string()),
+                kind: other.kind(),
+                error: ErrorFields::new(&other.code, other.message.as_deref()),
             })
             .collect();
         Self {
+            other_errors,
             granted: report.count("granted"),
             not_granted: report.not_granted(),
             error: report.stopped.as_ref().map(|error| format!("{error:#}")),
@@ -1076,10 +1272,11 @@ mod tests {
             {"assetId":"22","code":"SomethingNew","message":"said why"},
             {"assetId":33,"code":7}]}"#;
 
-        let outcomes = read_answer(answer, &[11, 22, 33, 44]).unwrap();
+        let answer = read_answer(answer, &[11, 22, 33, 44]).unwrap();
 
+        assert!(answer.others.is_empty());
         assert_eq!(
-            outcomes,
+            answer.outcomes,
             vec![
                 (11, Outcome::Granted),
                 (
@@ -1123,7 +1320,8 @@ mod tests {
         assert!(error.contains("403"), "{error}");
         assert!(error.contains("Scope not authorized."), "{error}");
         assert!(error.contains("asset-permissions:write"), "{error}");
-        assert!(error.contains("user's key"), "{error}");
+        assert!(error.contains("user's API key"), "{error}");
+        assert!(error.contains("IP restriction"), "{error}");
         assert!(!error.contains(KEY), "the key was printed: {error}");
         // A refusal is not retried, and the batches after it are not sent.
         assert_eq!(grants(&server).await.len(), 1);
@@ -1392,10 +1590,15 @@ mod tests {
                     22,
                     Outcome::Refused {
                         code: "AssetNotFound".to_string(),
-                        message: None,
+                        message: Some("said by Roblox".to_string()),
                     },
                 ),
             ],
+            others: vec![OtherError {
+                asset_id: Some(99),
+                code: "SomethingNew".to_string(),
+                message: None,
+            }],
             stopped: None,
         };
 
@@ -1406,12 +1609,120 @@ mod tests {
         assert!(document.get("env").is_none());
         assert_eq!(document["assets"][0]["asset_id"], "11");
         assert_eq!(document["assets"][0]["status"], "granted");
+        assert!(document["assets"][0].get("code").is_none());
         assert_eq!(document["assets"][1]["code"], "AssetNotFound");
+        assert_eq!(document["assets"][1]["roblox_message"], "said by Roblox");
+        assert_eq!(
+            document["assets"][1]["hint"],
+            "Roblox found no asset with this id"
+        );
+        assert_eq!(document["other_errors"][0]["asset_id"], "99");
+        assert_eq!(document["other_errors"][0]["kind"], "other_asset");
+        assert_eq!(document["other_errors"][0]["code"], "SomethingNew");
+        assert!(document["other_errors"][0].get("hint").is_none());
         assert_eq!(document["granted"], 1);
         assert_eq!(document["not_granted"], 1);
 
         let planned = serde_json::to_value(Document::planned(&plan)).unwrap();
         assert_eq!(planned["dry_run"], true);
         assert_eq!(planned["assets"][1]["status"], "planned");
+        assert!(planned.get("other_errors").is_none());
+    }
+
+    /// With dependencies granted along, an error can name an asset the
+    /// request did not. It is reported under its own id and fails the run,
+    /// even though every asset asked for was granted.
+    #[tokio::test]
+    async fn an_error_about_an_asset_not_asked_for_fails_the_run() {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"successAssetIds":[11],"errors":[{"assetId":99,"code":"SomethingNew"}]}"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let report = carry_out(&ctx(&server), &plan([11]), SEND, never_asked)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(report.outcomes, vec![(11, Outcome::Granted)]);
+        assert_eq!(
+            report.others,
+            vec![OtherError {
+                asset_id: Some(99),
+                code: "SomethingNew".to_string(),
+                message: None,
+            }]
+        );
+        let error = report.verdict().unwrap_err().to_string();
+        assert!(error.contains("did not name"), "{error}");
+    }
+
+    /// An error that names no asset is kept with Roblox's text, not skipped.
+    #[test]
+    fn an_error_naming_no_asset_is_kept() {
+        let answer = r#"{"successAssetIds":[11],"errors":[{"code":"Odd","message":"why"}]}"#;
+
+        let answer = read_answer(answer, &[11]).unwrap();
+
+        assert_eq!(answer.outcomes, vec![(11, Outcome::Granted)]);
+        assert_eq!(
+            answer.others,
+            vec![OtherError {
+                asset_id: None,
+                code: "Odd".to_string(),
+                message: Some("why".to_string()),
+            }]
+        );
+        assert_eq!(answer.others[0].kind(), "no_asset");
+    }
+
+    #[test]
+    fn an_ids_file_saved_with_a_bom_is_read() {
+        assert_eq!(parse_ids("\u{feff}11, 22\n").unwrap(), vec![11, 22]);
+    }
+
+    #[test]
+    fn an_ids_file_of_comments_only_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ids.txt");
+        std::fs::write(&file, "# nothing yet\n\n").unwrap();
+
+        let error = gather_ids(&[], Some(&file), &dir.path().join(CONFIG_FILE))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("has no asset ids"), "{error}");
+        assert!(error.contains("ids.txt"), "{error}");
+    }
+
+    #[test]
+    fn the_question_lists_twenty_ids_and_counts_the_rest() {
+        let listing = plan(1..=25).listing();
+        let lines: Vec<&str> = listing.lines().collect();
+        assert_eq!(lines.len(), 21);
+        assert_eq!(lines[0], "  1");
+        assert_eq!(lines[19], "  20");
+        assert_eq!(lines[20], "  ... and 5 more");
+
+        assert_eq!(plan([7, 8]).listing(), "  7\n  8");
+    }
+
+    /// A rate limit too long to wait out keeps the retry layer's sentence
+    /// and Roblox's answer as two sentences.
+    #[test]
+    fn a_long_rate_limit_reads_as_two_sentences() {
+        let error = anyhow::Error::new(ApiError::new(reqwest::StatusCode::TOO_MANY_REQUESTS, ""))
+            .context("Rate limited, and the limit reopens in 300s.");
+
+        let told = refusal(error).to_string();
+
+        assert!(!told.contains(".:"), "{told}");
+        assert!(
+            told.starts_with("Rate limited, and the limit reopens in 300s. Roblox answered 429"),
+            "{told}"
+        );
     }
 }

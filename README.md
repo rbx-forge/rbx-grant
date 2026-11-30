@@ -82,20 +82,20 @@ Repeated ids are sent once.
 
 ## Before you grant
 
-- **It is permanent.** Roblox's documentation on asset privacy says that a permission granted to an experience cannot be revoked. So the tool shows the count and the universe, says that the grant cannot be revoked, and asks. `--yes` skips the question. A run that cannot ask (no terminal, or `--json`) refuses without `--yes`. `--dry-run` shows the plan and sends nothing, with or without a key.
-- **Many assets need no grant.** Images, decals and meshes are Open Use unless their owner turned Asset Privacy on, and any experience can use them. Audio and video are restricted, and those are what this tool is for.
+- **It is permanent.** Roblox's documentation on asset privacy says that a permission granted to an experience cannot be revoked. So the tool lists the ids (the first 20, then a count of the rest), shows the count and the universe, says that the grant cannot be revoked, and asks. `--yes` skips the question. A run that cannot ask (no terminal, or `--json`) refuses without `--yes`. `--dry-run` shows the plan and sends nothing, with or without a key.
+- **Which assets need a grant.** Any restricted asset does. Audio and video are always restricted. Images, decals and meshes are restricted when their owner has Asset Privacy on, which is the default for accounts and groups created since its full release in 2026 and an opt-in for older ones, and it applies only to assets uploaded after it was turned on. An asset's Permissions page in the Creator Hub shows which it is.
 - **Dependencies are granted too.** Each asset is sent with `grantToDependencies` on, so an asset that uses others brings them along. `--no-dependencies` turns it off.
 
 ## The key
 
 The call needs an Open Cloud API key with the `asset-permissions:write` scope, and **not just any key with that scope**:
 
-- it has to be a **user's** key, not a group's (keys made with rbx-apikey are user keys);
+- it has to be a **user's API key** (one created by a user account, not a group);
 - that user needs rights on the assets **and** edit access to the target universe, personally or through a role in the group that owns it.
 
 So one person who belongs to two groups can grant group B's audio to group A's universe with their own key. A game's own deploy key is usually the wrong key: it belongs to the group, or to a user with no rights on the other side's assets.
 
-A key without the scope gets a 403, and the error names the scope and the rule above. The key is never printed.
+A key without the scope gets a 403, and the error names the scope and the rule above. A 403 can also come from an IP restriction on the key, or from a user with no access to the universe. The key is never printed.
 
 ## Output
 
@@ -111,7 +111,11 @@ Plan: grant universe 9876543210 (env prod) permission to use 3 asset(s), with th
 Done: 2 granted, 1 refused
 ```
 
-A code Roblox returns that has no explanation here is shown exactly as Roblox wrote it. The run exits non-zero when any asset was not granted. The ones that were granted stay granted, and running the same command again is safe.
+A code Roblox returns that has no explanation here is shown exactly as Roblox wrote it, with Roblox's message when it sends one.
+
+Since dependencies are granted along, Roblox may report an error about an asset the request did not name, a dependency most likely (that answer has not been measured), or an error that names no asset. Either is shown on its own line with Roblox's code and text, and fails the run even when every asset asked for was granted.
+
+The run exits non-zero when any asset was not granted or any such error came back. The ones that were granted stay granted, and running the same command again is safe.
 
 ## How Roblox answers
 
@@ -126,7 +130,18 @@ A rate limit (429), a server error (5xx), a timeout or a failed connection is se
 
 ## JSON
 
-`--json` prints one document on stdout, and the lines for reading go to stderr. It cannot ask, so it needs `--yes` or `--dry-run`.
+With `--json`, stdout carries one JSON document and nothing else: the per-asset lines and the count are not printed, since the document holds them. stderr gets the two lines before the requests (where the ids came from, and the plan), any wait before a retry, and the error the run ends with. A run with `--json` cannot ask, so it needs `--yes` or `--dry-run`.
+
+Once the command line parses, every run writes its document, including one that stops before sending anything (no ids, no target, no key, no `--yes`). That one holds only the reason:
+
+```json
+{
+  "schema_version": 1,
+  "error": "refusing to grant without a confirmation: ..."
+}
+```
+
+A run that got as far as its plan writes:
 
 ```json
 {
@@ -137,14 +152,16 @@ A rate limit (429), a server error (5xx), a timeout or a failed connection is se
   "dry_run": false,
   "assets": [
     { "asset_id": "1234567890", "status": "granted" },
-    { "asset_id": "1234567891", "status": "refused", "code": "AssetNotFound", "message": "Roblox found no asset with this id" }
+    { "asset_id": "1234567891", "status": "refused", "code": "AssetNotFound", "hint": "Roblox found no asset with this id" }
   ],
   "granted": 1,
   "not_granted": 1
 }
 ```
 
-Ids are strings. `status` is `planned` on a dry run, otherwise `granted`, `refused`, `unreported` (Roblox's answer did not mention it), `request_failed` (its request failed) or `not_sent` (a request before it failed). `env` and `error`, the failure that stopped the run, are left out when there is none.
+Ids are strings. `status` is `planned` on a dry run, otherwise `granted`, `refused`, `unreported` (Roblox's answer did not mention it), `request_failed` (its request failed) or `not_sent` (a request before it failed). A refused asset carries Roblox's `code`, Roblox's own text as `roblox_message` when it sent one, and this tool's explanation as `hint` when it has one.
+
+`other_errors` lists the errors about an asset the request did not name (`"kind": "other_asset"`, with its `asset_id`) or about no asset (`"kind": "no_asset"`), with the same `code`, `roblox_message` and `hint`. It is left out when empty, as are `env` and `error` (the failure that stopped the run) when there is none.
 
 ## License
 
