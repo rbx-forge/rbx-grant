@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-30
+
 First release.
 
 - Grants a universe permission to use assets by id, through Open Cloud's `asset-permissions-api`, with `grantToDependencies` on (`--no-dependencies` turns it off) and `enableDeepAccessCheck` on.
