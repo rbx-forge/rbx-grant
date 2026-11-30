@@ -1,0 +1,65 @@
+[package]
+name = "rbx-grant"
+version = "0.1.0"
+edition = "2021"
+# Set by a dependency, not by this crate's own sources: `image`, which arrives
+# through `rbx-core`, declares 1.88. It moves when a dependency moves it; the
+# `msrv` CI job is what stops it moving silently.
+rust-version = "1.88"
+license = "MPL-2.0"
+description = "Grant a Roblox universe permission to use assets, from the command line"
+repository = "https://github.com/rbx-forge/rbx-grant"
+homepage = "https://github.com/rbx-forge/rbx-grant"
+authors = ["rbx-forge"]
+keywords = ["roblox", "assets", "permissions", "cli"]
+categories = ["command-line-utilities", "game-development"]
+readme = "README.md"
+# crates.io refuses a crate with a git dependency, and this one has one. The
+# binary ships through GitHub releases.
+publish = false
+
+[lib]
+name = "rbx_grant"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rbx-grant"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+colored = "3"
+# Same major as `rbx-core`, so a `reqwest` type passed between the two crates is
+# one type and not two of the same name. TLS is whatever `rbx-core` selects, which
+# is rustls over the OS trust store: no OpenSSL to find at launch.
+reqwest = { version = "0.13", default-features = false, features = ["json", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# `rbxgrant.toml`. The same major as `rbx-core`, which reads `rbxplace.toml`.
+toml = "1"
+# The HTTP client, the retry layer, `rbxplace.toml` resolution, the confirmation
+# prompt and the `--json` envelope. A release tag: Cargo.lock pins the commit it
+# names, and a fix arrives by moving the tag here, then `cargo update -p rbx-core`.
+rbx-core = { git = "https://github.com/rbx-forge/rbx-core", tag = "v0.5.1" }
+
+[dev-dependencies]
+tempfile = "3"
+wiremock = "0.6"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+todo = "warn"
+dbg_macro = "warn"
+print_stdout = "allow"   # CLI tool, println! is intentional
+print_stderr = "allow"

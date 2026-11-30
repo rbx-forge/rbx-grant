@@ -1,0 +1,24 @@
+# Git hooks managed by lefthook. Install once with `lefthook install`.
+# https://lefthook.dev/
+
+pre-commit:
+  parallel: true
+  commands:
+    fmt:
+      # Same check CI runs. Catching it locally avoids round-trips.
+      glob: "*.rs"
+      run: cargo fmt --all -- --check
+      fail_text: "rustfmt found unformatted files. Run `cargo fmt --all` then re-stage."
+    clippy:
+      # --all-targets so tests are linted too. -D warnings mirrors CI.
+      glob: "*.rs"
+      run: cargo clippy --all-targets --locked -- -D warnings
+      fail_text: "clippy found warnings. Fix them, or run `cargo clippy --fix` for auto-fixable ones."
+    punctuation:
+      # The em dash check CI runs, on the staged files only. One line: a
+      # multi-line block failed to parse under Git for Windows' shell.
+      run: git grep --cached -n -P '\x{2014}' -- {staged_files} ':(exclude)LICENSE' && exit 1 || exit 0
+      fail_text: "An em dash is staged. Use a colon, a comma, a full stop, or parentheses."
+
+# commit-msg hook intentionally omitted: Conventional Commits is kept by
+# discipline, and the changelog is written by hand at release time.
