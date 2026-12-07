@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
+### Security
+
+- `serde_json` 1.0.157, for RUSTSEC-2026-0649 (a `RawValue` deserialized from a map skipped JSON
+  validation) and RUSTSEC-2026-0650 (parsing untrusted input could overflow the stack).
+
 ## [0.1.0] - 2026-11-30
 
 First release.
