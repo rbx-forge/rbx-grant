@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Built on rbx-core 0.5.2 (was 0.5.1), like the other rbx-forge tools. Nothing changes in what
+  rbx-grant does: 0.5.2 only fixes how an empty cookie is read, and rbx-grant uses API keys only.
+
 ## [0.1.1] - 2026-12-07
 
 ### Security
