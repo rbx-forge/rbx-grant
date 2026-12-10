@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **Development has moved to [rbx-forge/kaji](https://github.com/rbx-forge/kaji/tree/main/tools/rbx-grant).** This repository is archived. Its releases and documentation stay online, so existing installs and links keep working; new releases are published from kaji.
+
 # rbx-grant
 
 Grant a Roblox universe permission to use assets by id, from the command line: audio or video uploaded by another account or by one of your groups, for a game that is not theirs.
